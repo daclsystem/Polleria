@@ -481,6 +481,7 @@ async function recibirSunat(orderId: string, config: SunatConfig, primeraFactura
       if (invoice.envioInicialPendiente) {
         delete invoice.envioInicialPendiente
         invoice.lastSentAt = new Date().toISOString()
+        if (invoice.tipo === 'factura') primeraFactura = true
       }
       try {
         if (resumen) {
@@ -540,11 +541,11 @@ async function recibirSunat(orderId: string, config: SunatConfig, primeraFactura
   return invoice
 }
 
-async function enviarBoletaInicial(orderId: string, auth: ReturnType<typeof credencialesSunat>) {
+async function enviarComprobanteInicial(orderId: string, auth: ReturnType<typeof credencialesSunat>) {
   const envio = await withInvoiceLock(async (tx) => {
     const invoices = await readInvoices(tx)
     const invoice = invoices.find((item) => item?.orderId === orderId)
-    if (!invoice?.envioInicialPendiente || !invoice.resumen || invoice.status !== 'pendiente' ||
+    if (!invoice?.envioInicialPendiente || (!invoice.resumen && invoice.tipo !== 'factura') || invoice.status !== 'pendiente' ||
         invoice.rucEmisor !== auth.ruc) return null
     const inicio = Date.now()
     delete invoice.envioInicialPendiente
@@ -552,16 +553,21 @@ async function enviarBoletaInicial(orderId: string, auth: ReturnType<typeof cred
     // Protege el envío en curso ante reintentos y reinicios sin bloquear la siguiente venta.
     invoice.nextRetryAt = new Date(inicio + ESPERA_SUNAT_0140).toISOString()
     await writeConfig('invoices', invoices, tx)
-    return { nombre: invoice.resumen.nombre, ticket: invoice.resumen.ticket, inicio: invoice.lastSentAt }
+    return { nombre: invoice.resumen?.nombre || nombreSunat(invoice), ticket: invoice.resumen?.ticket, inicio: invoice.lastSentAt, invoice: { ...invoice } }
   })
   if (!envio) return
 
   let ticket = envio.ticket
+  let cdr: ReturnType<typeof parseCdr> | null = null
   let mensaje = ''
   let codigo: string | undefined
   try {
-    ticket ||= await ticketResumenGuardado(orderId) || await enviarResumenFirmado(orderId, envio.nombre, auth)
-    mensaje = `Resumen enviado. SUNAT asignó el ticket ${ticket}.`
+    if (envio.invoice.tipo === 'factura') {
+      cdr = await enviarFacturaReservada(envio.invoice, auth, envio.nombre)
+    } else {
+      ticket ||= await ticketResumenGuardado(orderId) || await enviarResumenFirmado(orderId, envio.nombre, auth)
+      mensaje = `Resumen enviado. SUNAT asignó el ticket ${ticket}.`
+    }
   } catch (error) {
     mensaje = (error as Error).message || 'SUNAT aún no confirmó el envío.'
     codigo = (error as Error & { sunatCode?: string }).sunatCode
@@ -569,14 +575,23 @@ async function enviarBoletaInicial(orderId: string, auth: ReturnType<typeof cred
   const actualizado = await withInvoiceLock(async (tx) => {
     const invoices = await readInvoices(tx)
     const invoice = invoices.find((item) => item?.orderId === orderId)
-    if (!invoice?.resumen || invoice.resumen.nombre !== envio.nombre || invoice.lastSentAt !== envio.inicio ||
+    if (!invoice || (invoice.resumen?.nombre || nombreSunat(invoice)) !== envio.nombre || invoice.lastSentAt !== envio.inicio ||
         invoice.status !== 'pendiente') return null
-    if (ticket) {
+    if (ticket && invoice.resumen) {
       invoice.resumen.ticket = ticket
       delete invoice.nextRetryAt
     }
-    invoice.sunatCode = codigo
-    invoice.mensaje = codigo === '0140' && invoice.nextRetryAt ? mensajeEsperaSunat(invoice.nextRetryAt, codigo) : mensaje
+    if (cdr) {
+      await saveComprobanteFile(orderId, 'cdr', cdr.zip)
+      invoice.status = Number(cdr.code) === 0 ? 'aceptada' : 'rechazada'
+      invoice.mensaje = cdr.message || `SUNAT ${cdr.code}`
+      delete invoice.sunatCode
+      delete invoice.nextRetryAt
+      if (invoice.status === 'aceptada') await prepararCorreo(invoice, envio.nombre, tx)
+    } else {
+      invoice.sunatCode = codigo
+      invoice.mensaje = codigo === '0140' && invoice.nextRetryAt ? mensajeEsperaSunat(invoice.nextRetryAt, codigo) : mensaje
+    }
     await writeConfig('invoices', invoices, tx)
     return invoice
   })
@@ -603,7 +618,7 @@ export async function procesarPendientesSunat() {
     const consultar = async (pendiente: Invoice) => {
       if (pendiente.envioInicialPendiente) {
         try {
-          await enviarBoletaInicial(pendiente.orderId, auth)
+          await enviarComprobanteInicial(pendiente.orderId, auth)
         } catch {
           console.warn(`[sunat-pendientes] No se pudo iniciar el envío de ${pendiente.serie}-${pendiente.numero}.`)
         }
@@ -692,18 +707,22 @@ export function iniciarSeguimientoSunat() {
   consultar()
 }
 
-async function datosBoletaDeCaja(orderId: string, order: { DocTipo?: string; DocNumero?: string; DocNombre?: string; DocAddress?: string; Total: number }, tx: sql.Transaction) {
-  if (order.DocTipo !== 'boleta_simple' && order.DocTipo !== 'boleta_dni') {
-    throw new Error('El pedido no tiene una boleta seleccionada en caja.')
+async function datosComprobanteDeCaja(orderId: string, order: { DocTipo?: string; DocNumero?: string; DocNombre?: string; DocAddress?: string; Total: number }, tx: sql.Transaction) {
+  const factura = order.DocTipo === 'factura'
+  if (!factura && order.DocTipo !== 'boleta_simple' && order.DocTipo !== 'boleta_dni') {
+    throw new Error('El pedido no tiene un comprobante seleccionado en caja.')
   }
-  const identificado = order.DocTipo === 'boleta_dni'
+  const identificado = factura || order.DocTipo === 'boleta_dni'
   const cliente = {
-    tipDoc: identificado ? '1' : '0',
+    tipDoc: factura ? '6' : identificado ? '1' : '0',
     num: identificado ? String(order.DocNumero || '').replace(/\D/g, '') : '',
     nombre: identificado ? String(order.DocNombre || '') : '',
     direccion: identificado ? order.DocAddress : undefined,
   }
-  if (identificado && (!/^[0-9]{8}$/.test(cliente.num) || cliente.num === '00000000')) {
+  if (factura && (!/^[0-9]{11}$/.test(cliente.num) || cliente.nombre.trim().length < 2)) {
+    throw new Error('La factura requiere RUC y razón social.')
+  }
+  if (!factura && identificado && (!/^[0-9]{8}$/.test(cliente.num) || cliente.num === '00000000')) {
     throw new Error('La boleta con DNI requiere un documento válido.')
   }
   const { recordset } = await new sql.Request(tx)
@@ -714,7 +733,7 @@ async function datosBoletaDeCaja(orderId: string, order: { DocTipo?: string; Doc
   const items = recordset
     .map((item) => ({ descripcion: item.Name.trim(), cantidad: num(item.Qty), precio: num(item.Price) }))
     .filter((item) => item.cantidad > 0 && item.precio > 0)
-  if (!items.length || items.some((item) => !item.descripcion)) throw new Error('Revisa el detalle de la boleta.')
+  if (!items.length || items.some((item) => !item.descripcion)) throw new Error('Revisa el detalle del comprobante.')
 
   // Distribuye el total pagado, incluidos descuentos y redondeos, en centavos acumulados.
   const bruto = items.reduce((suma, item) => suma + item.cantidad * item.precio, 0)
@@ -728,7 +747,7 @@ async function datosBoletaDeCaja(orderId: string, order: { DocTipo?: string; Doc
     asignado = hasta
     return { ...item, precio: Number((importe / item.cantidad).toFixed(10)) }
   }).filter((item) => item.precio > 0)
-  return { tipo: 'boleta' as const, cliente, lines }
+  return { tipo: factura ? 'factura' as const : 'boleta' as const, cliente, lines }
 }
 
 async function reservarComprobante(orderId: string, config: SunatConfig, datos?: Pick<EmitInput, 'tipo' | 'cliente' | 'lines'>) {
@@ -749,7 +768,7 @@ async function reservarComprobante(orderId: string, config: SunatConfig, datos?:
     if (!order?.Paid || /^(cancelad[oa]|eliminad[oa]|anulad[oa])$/i.test(order.Status) || !(Number(order.Total) > 0)) {
       throw Object.assign(new Error('El comprobante requiere un pedido pagado y vigente.'), { status: 400 })
     }
-    const { tipo, cliente, lines } = datos ?? await datosBoletaDeCaja(orderId, order, tx)
+    const { tipo, cliente, lines } = datos ?? await datosComprobanteDeCaja(orderId, order, tx)
     if (String(order.DocTipo || '').toLowerCase() === 'factura' && tipo !== 'factura') {
       throw Object.assign(new Error('El pedido requiere una factura.'), { status: 400 })
     }
@@ -771,18 +790,18 @@ async function reservarComprobante(orderId: string, config: SunatConfig, datos?:
       lastSentAt: now.toISOString(),
       clienteDoc: data.cliente.documento, clienteNombre: data.cliente.nombre, canal: 'sunat', rucEmisor: ruc, resumen,
       ...(!datos && { envioInicialPendiente: true as const }),
-      mensaje: datos ? 'En espera de la constancia de SUNAT.' : 'Boleta generada. En espera de envío a SUNAT.',
+      mensaje: datos ? 'En espera de la constancia de SUNAT.' : 'Comprobante generado. En espera de envío a SUNAT.',
     }
     await writeConfig('invoices', [reserved, ...invoices], tx)
     return { invoice: reserved, nuevo: true }
   })
 }
 
-export async function emitirBoletaAlCobrar(id: string) {
+export async function emitirComprobanteAlCobrar(id: string) {
   const config = (await readConfig<SunatConfig>('sunat')) ?? {}
   const { invoice, nuevo } = await reservarComprobante(id.toLowerCase(), config)
   const comprobante = comprobanteParaImpresion(invoice)
-  if (comprobante?.tipo !== 'boleta' || comprobante.rucEmisor !== String(config.ruc || '').trim()) {
+  if (!comprobante || comprobante.rucEmisor !== String(config.ruc || '').trim()) {
     throw new Error('El pedido ya tiene un comprobante registrado en Facturación.')
   }
   if (nuevo) emitEvent('invoice:updated', invoice, ['ops', 'caja'])

@@ -1,4 +1,5 @@
 import type { OrderItem, Product } from '../types'
+import { normalizeOrderId } from './orderSync'
 
 const NO_KITCHEN_CAT = /bebida|gaseosas?|refresco|jugo|agua|cerveza|vino|trago|licor/i
 
@@ -21,7 +22,7 @@ export function productGoesToKitchen(
 export function itemGoesToKitchen(item: OrderItem, products: Product[]) {
   if (!item.productId || item.productId === 'delivery') return false
   if (/^delivery$/i.test(item.name) || /delivery|envio|envío/i.test(item.name)) return false
-  const p = products.find((x) => x.id === item.productId)
+  const p = products.find((x) => normalizeOrderId(x.id) === normalizeOrderId(item.productId))
   return productGoesToKitchen(p)
 }
 
@@ -32,8 +33,9 @@ export function filterKitchenItems(items: OrderItem[], products: Product[]) {
 /** Estado de cocina del ítem (legacy: sin kitchenStatus → pendiente si va a cocina) */
 export function itemKitchenWave(item: OrderItem, products: Product[]): KitchenWave | null {
   if (!itemGoesToKitchen(item, products)) return null
-  if (item.kitchenStatus === 'en_cocina' || item.kitchenStatus === 'listo' || item.kitchenStatus === 'pendiente') {
-    return item.kitchenStatus
+  const status = typeof item.kitchenStatus === 'string' ? item.kitchenStatus.trim().toLowerCase() : item.kitchenStatus
+  if (status === 'en_cocina' || status === 'listo' || status === 'pendiente') {
+    return status
   }
   return 'pendiente'
 }

@@ -139,10 +139,11 @@ export function comprobanteTicket(order: Order) {
   const boletaSolicitada = order.docTipo === 'boleta_dni' || order.docTipo === 'boleta_simple'
   const factura = comprobante ? comprobante.tipo === 'factura' : order.docTipo === 'factura'
   const titulo = comprobante
-    ? (factura ? 'FACTURA ELECTRÓNICA' : 'BOLETA DE VENTA ELECTRÓNICA')
-    : (factura ? 'FACTURA' : 'TICKET DE VENTA')
+    ? (factura ? 'FACTURA DE VENTA ELECTRÓNICA' : 'BOLETA DE VENTA ELECTRÓNICA')
+    : 'TICKET DE VENTA'
   const referencia = comprobante ? `${comprobante.serie}-${String(comprobante.numero).padStart(8, '0')}` : ''
   const estado = comprobante?.status === 'rechazada' ? 'Rechazada por SUNAT'
+    : !comprobante && order.paid && factura ? 'Factura pendiente de emisión'
     : !comprobante && order.paid && boletaSolicitada ? 'Boleta pendiente de emisión' : ''
   const numero = comprobante ? comprobante.clienteDoc
     : factura || order.docTipo === 'boleta_dni' ? order.docNumero : undefined

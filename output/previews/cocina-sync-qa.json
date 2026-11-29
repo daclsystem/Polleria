@@ -1,0 +1,15 @@
+{
+  "ok": true,
+  "checks": {
+    "prepaidOldNuevoStillVisible": true,
+    "caseInsensitiveProductIds": true,
+    "deliveryEventImmediatelyHidesTicket": true,
+    "staleGetCannotRestoreDelivery": true,
+    "newerAdditionalCanReopen": true,
+    "oldDeliveryCannotCloseNewerAdditional": true,
+    "emissionRequests": 0,
+    "pageErrors": [],
+    "bootstrapResponses": 6,
+    "blockedRemoteRequests": 1
+  }
+}

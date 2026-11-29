@@ -8,7 +8,8 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "test:sunat": "npm run build && node --test test/sunat.test.mjs test/sunat-pending.test.mjs",
-    "test:comprobantes": "npm run build && node --test test/comprobanteDescarga.test.mjs"
+    "test:comprobantes": "npm run build && node --test test/comprobanteDescarga.test.mjs",
+    "test:orders": "npm run build && node --test test/orderStatus.test.mjs"
   },
   "dependencies": {
     "@xmldom/xmldom": "^0.9.12",

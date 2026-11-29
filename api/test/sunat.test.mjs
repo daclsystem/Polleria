@@ -9,7 +9,7 @@ import { SignedXml } from 'xml-crypto'
 import { sql } from '../dist/db.js'
 import { saveCertificado } from '../dist/lib/certificado.js'
 import {
-  activarEmision, comprobantePrueba, comprobantesParaImpresion, configuracionSunat, emitirBoletaAlCobrar,
+  activarEmision, comprobantePrueba, comprobantesParaImpresion, configuracionSunat, emitirComprobanteAlCobrar,
   emitirComprobante, estadoEmision, guardarConfiguracionSunat, probarSunat, procesarPendientesSunat, reintentarSunat,
 } from '../dist/lib/emision.js'
 import { parseCdr, parseXml, pkcs12SigningKeys, signedInvoice } from '../dist/lib/sunat.js'
@@ -168,6 +168,7 @@ test('habilita boletas y facturas sin key, conserva reintentos y valida pedido, 
 
   const payloads = []
   let duranteEnvioDeCaja
+  let duranteEnvioDeFactura
   const resultXml = (content) => new Response(`<soap:Envelope xmlns:soap="${SOAP}" xmlns:ser="${SERVICE}">
       <soap:Body>${content}</soap:Body></soap:Envelope>`)
   const fetchMock = t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -197,6 +198,7 @@ test('habilita boletas y facturas sin key, conserva reintentos y valida pedido, 
       return resultXml('<ser:sendSummaryResponse><ticket>123456</ticket></ser:sendSummaryResponse>')
     }
     assert.equal(options.headers.SOAPAction, 'urn:sendBill')
+    if (duranteEnvioDeFactura) await duranteEnvioDeFactura()
     const cdr = cdrZip(filename, filename.split('-').slice(2).join('-'), '0')
     return resultXml(`<ser:sendBillResponse><applicationResponse>${cdr.toString('base64')}</applicationResponse></ser:sendBillResponse>`)
   })
@@ -262,15 +264,15 @@ test('habilita boletas y facturas sin key, conserva reintentos y valida pedido, 
 
   const idCaja = 'c4ab2aae-126e-4d3b-9dea-d0381803a85f'
   orderOverride = { DocTipo: 'boleta_dni', DocNumero: '98765432', DocNombre: 'COMPRADOR FICTICIO', Paid: false }
-  await assert.rejects(emitirBoletaAlCobrar(idCaja), /pedido pagado y vigente/)
+  await assert.rejects(emitirComprobanteAlCobrar(idCaja), /pedido pagado y vigente/)
   orderOverride.Paid = true
-  const boletaCaja = await emitirBoletaAlCobrar(idCaja)
+  const boletaCaja = await emitirComprobanteAlCobrar(idCaja)
   assert.equal(boletaCaja.status, 'pendiente')
   assert.equal(boletaCaja.serie, 'B003')
   assert.equal(boletaCaja.numero, 9)
   assert.equal(boletaCaja.clienteDoc, '98765432')
   assert.equal(boletaCaja.clienteNombre, 'COMPRADOR FICTICIO')
-  assert.deepEqual(await emitirBoletaAlCobrar(idCaja.toUpperCase()), boletaCaja)
+  assert.deepEqual(await emitirComprobanteAlCobrar(idCaja.toUpperCase()), boletaCaja)
   assert.equal(fetchMock.mock.callCount(), 6)
   const xmlCaja = await readFile(join(dir, 'comprobantes', idCaja, 'xml.xml'), 'utf8')
   assert.match(xmlCaja, /<cbc:ID>B003-9<\/cbc:ID>/)
@@ -292,6 +294,39 @@ test('habilita boletas y facturas sin key, conserva reintentos y valida pedido, 
   const reimpresion = (await comprobantesParaImpresion()).get(idCaja)
   assert.deepEqual(reimpresion, { ...boletaCaja, status: 'aceptada' })
   assert.equal(fetchMock.mock.callCount(), 8)
+
+  const idFacturaCaja = '76a8b975-8333-453c-8ee8-aa69368bdc60'
+  orderOverride = { DocTipo: 'factura', DocNumero: '12345678', DocNombre: 'EMPRESA FICTICIA' }
+  await assert.rejects(emitirComprobanteAlCobrar(idFacturaCaja), /requiere RUC y razón social/)
+  orderOverride.DocNumero = '20600000005'
+  orderOverride.DocNombre = ''
+  await assert.rejects(emitirComprobanteAlCobrar(idFacturaCaja), /requiere RUC y razón social/)
+  orderOverride.DocNombre = 'EMPRESA FICTICIA'
+  const facturaCaja = await emitirComprobanteAlCobrar(idFacturaCaja)
+  assert.equal(facturaCaja.tipo, 'factura')
+  assert.equal(facturaCaja.serie, 'F003')
+  assert.equal(facturaCaja.numero, 2)
+  assert.equal(facturaCaja.status, 'pendiente')
+  assert.equal(facturaCaja.clienteDoc, '20600000005')
+  assert.equal(facturaCaja.clienteNombre, 'EMPRESA FICTICIA')
+  assert.deepEqual(await emitirComprobanteAlCobrar(idFacturaCaja.toUpperCase()), facturaCaja)
+  assert.equal(fetchMock.mock.callCount(), 8, 'Caja devuelve la numeración sin esperar a SUNAT')
+  const xmlFacturaCaja = await readFile(join(dir, 'comprobantes', idFacturaCaja, 'xml.xml'), 'utf8')
+  assert.match(xmlFacturaCaja, /<cbc:ID>F003-2<\/cbc:ID>/)
+  assert.match(xmlFacturaCaja, /<cbc:PayableAmount currencyID="PEN">20\.00<\/cbc:PayableAmount>/)
+  assert.match(xmlFacturaCaja, /EMPRESA FICTICIA/)
+  duranteEnvioDeFactura = async () => {
+    const enCurso = await reintentarSunat(idFacturaCaja)
+    assert.equal(enCurso.status, 'pendiente')
+    assert.equal(enCurso.numero, facturaCaja.numero)
+    assert.ok(enCurso.nextRetryAt)
+    assert.equal(fetchMock.mock.callCount(), 9)
+  }
+  await procesarPendientesSunat()
+  assert.deepEqual((await comprobantesParaImpresion()).get(idFacturaCaja), { ...facturaCaja, status: 'aceptada' })
+  assert.equal(fetchMock.mock.callCount(), 9)
+  await procesarPendientesSunat()
+  assert.equal(fetchMock.mock.callCount(), 9, 'Una factura confirmada no se vuelve a enviar')
   orderOverride = {}
 
   await guardarConfiguracionSunat({ ruc: '' })

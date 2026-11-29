@@ -3,7 +3,7 @@ import { v4 as uuid } from 'uuid'
 import { getPool, sql } from '../db.js'
 import { authRequired, requireRoles } from '../auth.js'
 import { emitEvent, roomsForOrderStatus } from '../realtime.js'
-import { emitirBoletaAlCobrar } from '../lib/emision.js'
+import { emitirComprobanteAlCobrar } from '../lib/emision.js'
 import { notifyOrderCreatedServer, notifyOrderPaidServer, notifyOrderStatusServer } from '../lib/whatsappNotify.js'
 import {
   deductStockForKitchenItems,
@@ -1024,7 +1024,7 @@ ordersRouter.post('/:id/payments', authRequired, requireRoles('admin', 'cajero')
   let paid: boolean
   let totalPaid: number
   let closedAsDelivered = false
-  let emitirBoleta = false
+  let emitirDocumento = false
   let billingGuardado = true
   try {
     const existing = await loadOrder(orderId, tx)
@@ -1150,7 +1150,7 @@ ordersRouter.post('/:id/payments', authRequired, requireRoles('admin', 'cajero')
     }
 
     const docTipo = billing?.docTipo || existing.DocTipo
-    emitirBoleta = paid && (docTipo === 'boleta_simple' || docTipo === 'boleta_dni')
+    emitirDocumento = paid && ['boleta_simple', 'boleta_dni', 'factura'].includes(String(docTipo))
     await tx.commit()
   } catch (e) {
     await tx.rollback()
@@ -1163,13 +1163,13 @@ ordersRouter.post('/:id/payments', authRequired, requireRoles('admin', 'cajero')
   })
   let comprobante
   let avisoComprobante
-  if (emitirBoleta) {
+  if (emitirDocumento) {
     try {
       if (!billingGuardado) throw new Error('No se guardaron los datos del comprobante.')
-      comprobante = await emitirBoletaAlCobrar(orderId)
+      comprobante = await emitirComprobanteAlCobrar(orderId)
     } catch (e) {
-      console.warn('[orders] boleta after payment', (e as Error).message)
-      avisoComprobante = 'El pago quedó registrado. Revisa la emisión de la boleta en Facturación.'
+      console.warn('[orders] comprobante after payment', (e as Error).message)
+      avisoComprobante = 'El pago quedó registrado. Revisa la emisión del comprobante en Facturación.'
     }
   }
   res.json({ order: paidOrder, paid, paidAmount: totalPaid, comprobante, avisoComprobante })

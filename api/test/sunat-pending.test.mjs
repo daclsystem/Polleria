@@ -666,6 +666,68 @@ test('dos pasadas automáticas solapadas consultan una sola vez el mismo ticket'
   assert.equal(f.calls.length, 1)
 })
 
+for (const code of ['0', '2324']) {
+  test(`la factura de caja se envía una vez y conserva el resultado SUNAT ${code}`, async (t) => {
+    const value = invoice('factura', { envioInicialPendiente: true })
+    const f = await fixture(t, [value])
+    await saveComprobanteFile(ORDER_ID, 'xml', Buffer.from('<Invoice>Documento ficticio de caja</Invoice>'))
+    f.respond((url, options) => {
+      assert.equal(url, BILL)
+      assert.equal(options.headers.SOAPAction, 'urn:sendBill')
+      assert.equal(sql.Transaction.prototype.commit.mock.callCount(), 1, 'El envío ocurre después de liberar el bloqueo SQL')
+      const cdr = cdrZip(nameFor(value), referenceFor(value), code)
+      return envelope(`<ser:sendBillResponse><applicationResponse>${cdr.toString('base64')}</applicationResponse></ser:sendBillResponse>`)
+    })
+    await procesarPendientesSunat()
+    const actual = f.storage.get('invoices')[0]
+    assert.equal(actual.status, code === '0' ? 'aceptada' : 'rechazada')
+    assert.equal(actual.serie, value.serie)
+    assert.equal(actual.numero, value.numero)
+    assert.equal(actual.envioInicialPendiente, undefined)
+    assert.equal(actual.nextRetryAt, undefined)
+    assert.deepEqual(await readFile(comprobanteFilePath(ORDER_ID, 'cdr')), cdrZip(nameFor(value), referenceFor(value), code))
+    await procesarPendientesSunat()
+    assert.equal(f.calls.length, 1)
+  })
+}
+
+test('un 0140 en el primer envío de factura de caja conserva el número y bloquea envíos duplicados', async (t) => {
+  const value = invoice('factura', { envioInicialPendiente: true })
+  const f = await fixture(t, [value])
+  const xml = Buffer.from('<Invoice>Documento ficticio de caja</Invoice>')
+  await saveComprobanteFile(ORDER_ID, 'xml', xml)
+  f.respond((url, options) => {
+    assert.equal(url, BILL)
+    assert.equal(options.headers.SOAPAction, 'urn:sendBill')
+    return fault140()
+  })
+  await procesarPendientesSunat()
+  const actual = f.storage.get('invoices')[0]
+  assert.equal(actual.status, 'pendiente')
+  assert.equal(actual.sunatCode, '0140')
+  assert.ok(Date.parse(actual.nextRetryAt) > Date.now())
+  assert.equal(actual.numero, value.numero)
+  await procesarPendientesSunat()
+  await reintentarSunat(ORDER_ID)
+  assert.equal(f.calls.length, 1)
+  assert.deepEqual(await readFile(comprobanteFilePath(ORDER_ID, 'xml')), xml)
+})
+
+test('un reintento manual puede iniciar la factura de caja antes que el seguimiento automático', async (t) => {
+  const value = invoice('factura', { envioInicialPendiente: true })
+  const f = await fixture(t, [value])
+  await saveComprobanteFile(ORDER_ID, 'xml', Buffer.from('<Invoice>Documento ficticio de caja</Invoice>'))
+  f.respond((url, options) => {
+    assert.equal(url, BILL)
+    assert.equal(options.headers.SOAPAction, 'urn:sendBill')
+    const cdr = cdrZip(nameFor(value), referenceFor(value))
+    return envelope(`<ser:sendBillResponse><applicationResponse>${cdr.toString('base64')}</applicationResponse></ser:sendBillResponse>`)
+  })
+  assert.equal((await reintentarSunat(ORDER_ID)).status, 'aceptada')
+  await procesarPendientesSunat()
+  assert.equal(f.calls.length, 1)
+})
+
 test('el seguimiento automático recupera el CDR de una factura sin volver a enviarla', async (t) => {
   const value = invoice()
   const f = await fixture(t, [value])

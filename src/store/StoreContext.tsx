@@ -54,6 +54,14 @@ import {
 } from '../lib/realtime'
 import { playSound } from '../lib/sounds'
 import { filterKitchenItems } from '../lib/kitchen'
+import {
+  applyServerOrderUpdate,
+  confirmServerOrder,
+  mergeOrderSnapshots,
+  normalizeOrderId,
+  normalizeServerOrderUpdate,
+  type ConfirmedOrder,
+} from '../lib/orderSync'
 import { createSeed } from '../data/seed'
 import { APP_NAME } from '../lib/paths'
 import { rememberWebSite } from '../lib/webSite'
@@ -293,6 +301,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const reloadInFlight = useRef<Promise<void> | null>(null)
   const reloadTrailing = useRef<Promise<void> | null>(null)
   const lastNoticeRef = useRef<{ text: string; at: number } | null>(null)
+  const confirmedOrders = useRef(new Map<string, ConfirmedOrder>())
+  const confirmedOrderRevision = useRef(0)
+  const confirmedSessionToken = useRef(getApiToken())
+
+  const applyConfirmedOrder = useCallback((payload: unknown, token = getApiToken()) => {
+    if (!token || token !== getApiToken()) return
+    const update = normalizeServerOrderUpdate(payload)
+    if (!update || (!update.status && update.paid === undefined && update.paidAmount === undefined)) return
+    const current = stateRef.current.orders.find((order) => normalizeOrderId(order.id) === update.id)
+    const confirmation = confirmServerOrder(confirmedOrders.current.get(update.id), update, ++confirmedOrderRevision.current, current?.items || [])
+    confirmedOrders.current.set(update.id, confirmation)
+    setState((prev) => ({ ...prev, orders: applyServerOrderUpdate(prev.orders, confirmation.update) }))
+  }, [])
 
   const pushNotice = useCallback((text: string, tone: LiveNotice['tone'] = 'info') => {
     const now = Date.now()
@@ -337,10 +358,20 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       return reloadTrailing.current
     }
     setApiLoading(true)
+    const startedRevision = confirmedOrderRevision.current
     const request = (async () => {
       try {
         const data = await apiBootstrap()
         if (getApiToken() !== token) return
+        const serverOrders = mergeOrderSnapshots((data.orders as Order[]).map((order) =>
+          reconcileOrderMoney(order, (data.settings as Settings)?.igvRate),
+        ), confirmedOrders.current, startedRevision)
+        // Un GET aceptado también es una versión confirmada: los eventos anteriores no deben pisarlo.
+        for (const order of serverOrders) {
+          const update = normalizeServerOrderUpdate(order)
+          if (update) confirmedOrders.current.set(update.id,
+            confirmServerOrder(confirmedOrders.current.get(update.id), update, confirmedOrderRevision.current, order.items))
+        }
         setApiError(null)
         setState((prev) => ({
           users: data.users as User[],
@@ -348,12 +379,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           tables: data.tables as Table[],
           inventory: data.inventory as InventoryItem[],
           settings: data.settings as Settings,
-          orders: mergeOrdersKitchenWaves(
-            (data.orders as Order[]).map((o) =>
-              reconcileOrderMoney(o, (data.settings as Settings)?.igvRate),
-            ),
-            prev.orders,
-          ),
+          orders: mergeOrdersKitchenWaves(serverOrders, prev.orders),
           customers: data.customers as Customer[],
           reservations: data.reservations as Reservation[],
           branches: data.branches as AppState['branches'],
@@ -386,7 +412,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     requireApi()
 
     const startLive = () => {
-      if (!getApiToken()) return () => {}
+      const token = getApiToken()
+      if (!token) return () => {}
       void reloadFromApi()
       const role = readStaffRole()
       connectRealtime(roomsForStaffRole(role))
@@ -433,6 +460,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           return
         }
 
+        if (event === 'order:status' || event === 'order:paid' || event === 'order:updated') applyConfirmedOrder(payload, token)
         scheduleReload()
         const { n, name, status, createdByUserId, createdBy } = orderLabel(payload)
         const currentRole = readStaffRole()
@@ -536,6 +564,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const detail = (ev as CustomEvent<{ scope?: string }>).detail
       if (detail?.scope && detail.scope !== 'staff') return
       stop()
+      if (confirmedSessionToken.current !== getApiToken()) {
+        confirmedOrders.current.clear()
+        confirmedOrderRevision.current = 0
+        confirmedSessionToken.current = getApiToken()
+      }
       setApiReady(false)
       if (!getApiToken('staff')) {
         setApiLoading(false)
@@ -549,7 +582,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       window.removeEventListener('polleria-auth', onAuth)
       stop()
     }
-  }, [reloadFromApi, scheduleReload, pushNotice])
+  }, [reloadFromApi, scheduleReload, pushNotice, applyConfirmedOrder])
 
   const patchLocal = useCallback((updater: (prev: AppState) => AppState) => {
     setState((prev) => updater(prev))
@@ -673,9 +706,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const updateOrderStatus = useCallback(
     (id: string, status: OrderStatus, kitchenFrom?: 'pendiente' | 'en_cocina') => {
       requireApi()
+      const token = getApiToken()
       patchLocal((prev) => {
         const orders = prev.orders.map((o) => {
-          if (o.id !== id) return o
+          if (normalizeOrderId(o.id) !== normalizeOrderId(id)) return o
           const from = kitchenFrom || (status === 'en_cocina' ? 'pendiente' : status === 'listo' ? 'en_cocina' : null)
           const items = o.items.map((it) => {
             if (!from) return it
@@ -695,31 +729,35 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           }
           return { ...o, status, items, updatedAt: new Date().toISOString() }
         })
-        const order = orders.find((o) => o.id === id)
+        const order = orders.find((o) => normalizeOrderId(o.id) === normalizeOrderId(id))
         let tables = prev.tables
         if (order?.tableId && (status === 'entregado' || status === 'cancelado' || status === 'eliminado')) {
           tables = tables.map((t) =>
-            t.id === order.tableId && t.orderId === id ? { ...t, status: 'libre', orderId: undefined } : t,
+            normalizeOrderId(t.id) === normalizeOrderId(order.tableId!) && t.orderId && normalizeOrderId(t.orderId) === normalizeOrderId(id) ? { ...t, status: 'libre', orderId: undefined } : t,
           )
         }
         if (order?.tableId && status === 'listo') {
-          tables = tables.map((t) => (t.id === order.tableId && t.orderId === id ? { ...t, status: 'cuenta' } : t))
+          tables = tables.map((t) => (normalizeOrderId(t.id) === normalizeOrderId(order.tableId!) && t.orderId && normalizeOrderId(t.orderId) === normalizeOrderId(id) ? { ...t, status: 'cuenta' } : t))
         }
         return { ...prev, orders, tables }
       })
       void apiUpdateOrderStatus(id, status, kitchenFrom)
-        .then(() => {
+        .then(({ order }) => {
+          if (token !== getApiToken()) return
+          applyConfirmedOrder(order, token)
           // No forzar reload inmediato en rondas de cocina: el API remoto aún puede
           // no persistir KitchenStatus y borraría “En fuego”. El sync periódico / merge lo cuida.
           if (kitchenFrom) return
           void reloadFromApi()
         })
         .catch(async (e) => {
+          if (token !== getApiToken()) return
           await reloadFromApi()
+          if (token !== getApiToken()) return
           setApiError((e as Error).message)
         })
     },
-    [patchLocal, reloadFromApi],
+    [patchLocal, reloadFromApi, applyConfirmedOrder],
   )
 
   const stockSacar = useCallback(
@@ -844,14 +882,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const payOrder = useCallback<StoreApi['payOrder']>(
     async (id, { payments, billing, keepKitchen }) => {
       requireApi()
+      const token = getApiToken()
       try {
-        const { paid, paidAmount, comprobante, avisoComprobante } = await apiPayOrder(id, payments, billing, { keepKitchen })
+        const { order, paid, paidAmount, comprobante, avisoComprobante } = await apiPayOrder(id, payments, billing, { keepKitchen })
+        if (token !== getApiToken()) return { paid: false }
+        applyConfirmedOrder(order, token)
         if (avisoComprobante) pushNotice(avisoComprobante, 'warn')
         await reloadFromApi()
+        if (token !== getApiToken()) return { paid: false }
         patchLocal((prev) => ({
           ...prev,
           orders: prev.orders.map((o) => {
-            if (o.id.toLowerCase() !== id.toLowerCase()) return o
+            if (normalizeOrderId(o.id) !== normalizeOrderId(id)) return o
             return {
               ...o,
               paid: o.paid || paid,
@@ -866,11 +908,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         }))
         return { paid, comprobante }
       } catch (e) {
+        if (token !== getApiToken()) return { paid: false }
         await reloadFromApi()
+        if (token !== getApiToken()) return { paid: false }
         throw e
       }
     },
-    [patchLocal, pushNotice, reloadFromApi],
+    [patchLocal, pushNotice, reloadFromApi, applyConfirmedOrder],
   )
 
   const cancelOrder = useCallback(
