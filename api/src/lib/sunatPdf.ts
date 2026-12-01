@@ -1,6 +1,7 @@
 import { jsPDF } from 'jspdf'
 import QRCode from 'qrcode'
 import type { SunatDocument } from './sunat.js'
+import { comprobanteQr } from './comprobanteImpresion.js'
 
 export async function comprobantePdf(data: SunatDocument, resumen: string, beta?: { pedidoNumero?: number }) {
   const pdf = new jsPDF({ format: 'a4', compress: true })
@@ -10,12 +11,7 @@ export async function comprobantePdf(data: SunatDocument, resumen: string, beta?
   const title = data.tipo === '01' ? 'Factura electrónica' : 'Boleta de venta electrónica'
   const reference = `${data.serie}-${data.numero}`
   const total = (value: number) => value.toFixed(2)
-  const qr = [
-    data.ruc, data.tipo, data.serie, data.numero, total(data.igv), total(data.total), date,
-    data.cliente.tipo === '-' ? '' : data.cliente.tipo,
-    data.cliente.tipo === '-' ? '' : data.cliente.documento,
-    resumen,
-  ].join('|')
+  const qr = comprobanteQr(data, resumen)
 
   function encabezadoDetalle(y: number) {
     pdf.setFont('helvetica', 'bold').setFontSize(10)

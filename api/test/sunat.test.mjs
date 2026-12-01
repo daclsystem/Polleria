@@ -14,6 +14,7 @@ import {
 } from '../dist/lib/emision.js'
 import { parseCdr, parseXml, pkcs12SigningKeys, signedInvoice } from '../dist/lib/sunat.js'
 import { comprobantePdf } from '../dist/lib/sunatPdf.js'
+import { representacionComprobante, representacionDesdeXml } from '../dist/lib/comprobanteImpresion.js'
 
 const DS = 'http://www.w3.org/2000/09/xmldsig#'
 const SOAP = 'http://schemas.xmlsoap.org/soap/envelope/'
@@ -45,6 +46,7 @@ for (const tipo of ['factura', 'boleta']) {
     verifier.loadSignature(dom.getElementsByTagNameNS(DS, 'Signature').item(0))
     assert.equal(verifier.checkSignature(text), true)
     assert.equal(verifier.checkSignature(text.replace('20.00</cbc:PayableAmount>', '21.00</cbc:PayableAmount>')), false)
+    assert.deepEqual(representacionDesdeXml(text), representacionComprobante(document, digest))
     const pdf = await comprobantePdf(document, digest)
     assert.equal(pdf.subarray(0, 4).toString(), '%PDF')
   })
@@ -272,6 +274,9 @@ test('habilita boletas y facturas sin key, conserva reintentos y valida pedido, 
   assert.equal(boletaCaja.numero, 9)
   assert.equal(boletaCaja.clienteDoc, '98765432')
   assert.equal(boletaCaja.clienteNombre, 'COMPRADOR FICTICIO')
+  assert.equal(boletaCaja.representacion.total, 20)
+  assert.equal(boletaCaja.representacion.tasa, 18)
+  assert.match(boletaCaja.representacion.qr, /\|03\|B003\|9\|/)
   assert.deepEqual(await emitirComprobanteAlCobrar(idCaja.toUpperCase()), boletaCaja)
   assert.equal(fetchMock.mock.callCount(), 6)
   const xmlCaja = await readFile(join(dir, 'comprobantes', idCaja, 'xml.xml'), 'utf8')
@@ -327,6 +332,14 @@ test('habilita boletas y facturas sin key, conserva reintentos y valida pedido, 
   assert.equal(fetchMock.mock.callCount(), 9)
   await procesarPendientesSunat()
   assert.equal(fetchMock.mock.callCount(), 9, 'Una factura confirmada no se vuelve a enviar')
+  // Los registros anteriores recuperan el detalle original del XML, aun con otra configuración.
+  const configOriginal = structuredClone(storage.get('sunat'))
+  storage.set('sunat', { ...configOriginal, razonSocial: 'EMISOR CAMBIADO', direccionFiscal: 'DIRECCION CAMBIADA' })
+  for (const id of [idCaja, idFacturaCaja]) delete storage.get('invoices').find((invoice) => invoice.orderId === id).representacion
+  const historicos = await comprobantesParaImpresion()
+  assert.deepEqual(historicos.get(idCaja), { ...boletaCaja, status: 'aceptada' })
+  assert.deepEqual(historicos.get(idFacturaCaja), { ...facturaCaja, status: 'aceptada' })
+  storage.set('sunat', configOriginal)
   orderOverride = {}
 
   await guardarConfiguracionSunat({ ruc: '' })

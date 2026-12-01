@@ -12,6 +12,7 @@ import {
   signedBoletaSummary, signedInvoice, type SunatDocument,
 } from './sunat.js'
 import { comprobantePdf } from './sunatPdf.js'
+import { representacionComprobante, representacionDesdeXml, type RepresentacionComprobante } from './comprobanteImpresion.js'
 
 const CAMPOS_SUNAT = [
   'ruc', 'razonSocial', 'direccionFiscal', 'establecimiento', 'usuario', 'serieboleta', 'seriefactura',
@@ -49,6 +50,7 @@ type Invoice = {
   nextRetryAt?: string
   lastSentAt?: string
   envioInicialPendiente?: true
+  representacion?: RepresentacionComprobante
 }
 
 type EnvioCorreo = CorreoComprobante & {
@@ -126,17 +128,31 @@ async function readInvoices(tx: sql.Transaction) {
   return invoices ?? []
 }
 
-export function comprobanteParaImpresion(invoice?: Invoice) {
+export async function comprobanteParaImpresion(invoice?: Invoice) {
   if (invoice?.canal !== 'sunat') return undefined
   const { tipo, serie, numero, status, fechaEmision, rucEmisor, clienteDoc, clienteNombre } = invoice
-  return { tipo, serie, numero, status, fechaEmision, rucEmisor, clienteDoc, clienteNombre }
+  let representacion = invoice.representacion
+  if (!representacion) {
+    try {
+      const xml = await fs.readFile(comprobanteFilePath(invoice.orderId, 'xml'), 'utf8')
+      const stored = representacionDesdeXml(xml)
+      if (stored.ruc !== rucEmisor || stored.serie !== serie || stored.numero !== numero || stored.tipo !== (tipo === 'factura' ? '01' : '03')) {
+        throw new Error('El XML no corresponde al comprobante registrado.')
+      }
+      representacion = stored
+    } catch {
+      // Conserva la numeración histórica aunque el archivo no esté disponible.
+      console.warn('[comprobantes] No se pudo recuperar la representación para impresión.')
+    }
+  }
+  return { tipo, serie, numero, status, fechaEmision, rucEmisor, clienteDoc, clienteNombre, ...(representacion && { representacion }) }
 }
 
 export async function comprobantesParaImpresion() {
   const invoices = await readConfig<Invoice[]>('invoices')
-  const comprobantes = new Map<string, NonNullable<ReturnType<typeof comprobanteParaImpresion>>>()
+  const comprobantes = new Map<string, NonNullable<Awaited<ReturnType<typeof comprobanteParaImpresion>>>>()
   for (const invoice of Array.isArray(invoices) ? invoices : []) {
-    const comprobante = comprobanteParaImpresion(invoice)
+    const comprobante = await comprobanteParaImpresion(invoice)
     if (comprobante && typeof invoice.orderId === 'string') comprobantes.set(invoice.orderId.toLowerCase(), comprobante)
   }
   return comprobantes
@@ -789,6 +805,7 @@ async function reservarComprobante(orderId: string, config: SunatConfig, datos?:
       orderId, tipo, serie: data.serie, numero, fechaEmision: now.toISOString(), status: 'pendiente', hashCdr: digest,
       lastSentAt: now.toISOString(),
       clienteDoc: data.cliente.documento, clienteNombre: data.cliente.nombre, canal: 'sunat', rucEmisor: ruc, resumen,
+      representacion: representacionComprobante(document, digest, cliente.direccion),
       ...(!datos && { envioInicialPendiente: true as const }),
       mensaje: datos ? 'En espera de la constancia de SUNAT.' : 'Comprobante generado. En espera de envío a SUNAT.',
     }
@@ -800,7 +817,7 @@ async function reservarComprobante(orderId: string, config: SunatConfig, datos?:
 export async function emitirComprobanteAlCobrar(id: string) {
   const config = (await readConfig<SunatConfig>('sunat')) ?? {}
   const { invoice, nuevo } = await reservarComprobante(id.toLowerCase(), config)
-  const comprobante = comprobanteParaImpresion(invoice)
+  const comprobante = await comprobanteParaImpresion(invoice)
   if (!comprobante || comprobante.rucEmisor !== String(config.ruc || '').trim()) {
     throw new Error('El pedido ya tiene un comprobante registrado en Facturación.')
   }

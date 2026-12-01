@@ -8,6 +8,7 @@
  */
 
 import { EscPosBuilder, rowText } from './escpos'
+import QRCode from 'qrcode'
 import { formatDate, formatTime, padOrder, reconcileOrderMoney, solesPrint } from './format'
 import { publicWebHost } from './paths'
 import { ticketPublicPhone } from './webSite'
@@ -26,6 +27,7 @@ export type TicketLine =
   | ({ t: 'row'; left: string; right: string } & Partial<Style>)
   | { t: 'sep'; char?: string }
   | { t: 'feed'; n?: number }
+  | { t: 'qr'; data: string }
 
 export interface TicketDoc {
   title: string
@@ -149,20 +151,73 @@ export function comprobanteTicket(order: Order) {
     : factura || order.docTipo === 'boleta_dni' ? order.docNumero : undefined
   const documento = numero && numero !== '-' ? `${factura || numero.length === 11 ? 'RUC' : 'DNI'} ${numero}` : ''
   const nombre = comprobante ? comprobante.clienteNombre : factura || boletaSolicitada ? order.docNombre : undefined
-  const direccion = factura || boletaSolicitada ? order.docAddress : undefined
+  const direccion = comprobante?.representacion
+    ? comprobante.representacion.clienteDireccion
+    : factura || boletaSolicitada ? order.docAddress : undefined
   return { titulo, referencia, estado, documento, nombre, direccion, factura, comprobante }
+}
+
+function buildComprobante(order: Order, settings: Settings, cols: number): TicketDoc {
+  const fiscal = comprobanteTicket(order)
+  const data = fiscal.comprobante?.representacion
+  const cliente = data?.cliente
+  const document = cliente
+    ? cliente.tipo === '-' ? '' : `${cliente.tipo === '6' ? 'RUC' : 'DNI'} ${cliente.documento}`
+    : fiscal.documento
+  const lines: TicketLine[] = [
+    { t: 'text', text: settings.name, align: 'center', bold: true },
+    ...(data ? [{ t: 'text' as const, text: data.razonSocial, align: 'center' as const, bold: true }] : []),
+    { t: 'text', text: data?.direccionFiscal || settings.address, align: 'center' },
+    { t: 'text', text: `RUC ${data?.ruc || fiscal.comprobante?.rucEmisor || settings.ruc}`, align: 'center' },
+    { t: 'sep', char: '=' },
+    { t: 'text', text: fiscal.titulo, align: 'center', bold: true },
+    { t: 'text', text: fiscal.referencia, align: 'center', bold: true },
+    { t: 'text', text: `Emisión ${formatDate(data?.fecha || fiscal.comprobante!.fechaEmision)} ${formatTime(data?.fecha || fiscal.comprobante!.fechaEmision)}`, align: 'center' },
+    { t: 'text', text: 'Contado · Soles', align: 'center' },
+  ]
+  if (fiscal.estado) lines.push({ t: 'text', text: fiscal.estado, align: 'center', bold: true })
+  if (!data) lines.push({ t: 'text', text: 'Datos fiscales incompletos. Consulte el PDF del comprobante.', align: 'center' })
+  lines.push({ t: 'sep' })
+  if (document) lines.push({ t: 'text', text: document })
+  lines.push({ t: 'text', text: cliente?.nombre || fiscal.nombre || 'CLIENTES VARIOS', bold: true })
+  if (fiscal.direccion) lines.push({ t: 'text', text: fiscal.direccion })
+  lines.push({ t: 'sep' }, { t: 'text', text: 'Descripción', bold: true })
+  lines.push({ t: 'row', left: 'Cant.', right: 'P. unit.     Importe', bold: true })
+  const items = data?.lineas || order.items.map((item) => ({
+    descripcion: item.name, cantidad: item.qty, precio: item.price, base: item.qty * item.price, igv: 0,
+  }))
+  for (const item of items) {
+    lines.push({ t: 'text', text: item.descripcion })
+    const precio = item.precio.toFixed(4).replace(/(\.\d{2}\d*?)0+$/, '$1')
+    lines.push({ t: 'row', left: String(item.cantidad), right: `${precio}   ${solesPrint(item.base + item.igv)}` })
+  }
+  lines.push({ t: 'sep' })
+  lines.push({ t: 'row', left: 'Op. gravadas', right: solesPrint(data?.base ?? order.subtotal) })
+  lines.push({ t: 'row', left: `IGV (${data?.tasa ?? settings.igvRate * 100} %)`, right: solesPrint(data?.igv ?? order.igv) })
+  lines.push({ t: 'row', left: 'TOTAL', right: solesPrint(data?.total ?? order.total), bold: true, size: 'double' })
+  if (data?.totalLetras) lines.push({ t: 'text', text: data.totalLetras })
+  if (data?.qr) lines.push({ t: 'feed' }, { t: 'qr', data: data.qr })
+  lines.push({ t: 'text', text: 'Representación impresa del comprobante electrónico', align: 'center' })
+  lines.push({ t: 'sep' })
+  lines.push({ t: 'text', text: `Pedido ${padOrder(order.number)} · ${TYPE_LABEL[order.type]}` })
+  if (order.tableNumber) lines.push({ t: 'text', text: `Mesa ${order.tableNumber}` })
+  lines.push({ t: 'text', text: `Mozo: ${order.createdBy || '—'}` })
+  lines.push({ t: 'text', text: `${PAY_LABEL[order.paymentMethod]} · PAGADO`, align: 'center' })
+  lines.push({ t: 'text', text: 'Gracias por su visita', align: 'center' }, { t: 'feed', n: 2 })
+  return { title: `${fiscal.titulo} ${fiscal.referencia}`, kind: 'caja', cols, beep: false, openDrawer: true, lines }
 }
 
 function buildCaja(order: Order, settings: Settings, cols: number): TicketDoc {
   const fiscal = comprobanteTicket(order)
+  if (fiscal.comprobante) return buildComprobante(order, settings, cols)
   const datosCliente = [fiscal.documento, fiscal.nombre, fiscal.direccion].filter((dato): dato is string => Boolean(dato))
   const lines: TicketLine[] = [
-    ...header(settings, true, fiscal.comprobante?.rucEmisor),
+    ...header(settings, true),
     { t: 'text', text: fiscal.titulo, align: 'center', bold: true },
   ]
   if (fiscal.referencia) lines.push({ t: 'text', text: fiscal.referencia, align: 'center', bold: true })
   if (fiscal.estado) lines.push({ t: 'text', text: fiscal.estado, align: 'center' })
-  lines.push(...orderMeta(order, { phone: true, address: true, caja: true, fechaEmision: fiscal.comprobante?.fechaEmision }), { t: 'sep' })
+  lines.push(...orderMeta(order, { phone: true, address: true, caja: true }), { t: 'sep' })
   if (datosCliente.length) {
     for (const dato of datosCliente) lines.push({ t: 'text', text: dato })
     lines.push({ t: 'sep' })
@@ -300,6 +355,41 @@ function widthFor(cols: number, size: Size) {
   return size === 'normal' ? cols : Math.floor(cols / 2)
 }
 
+function wrapText(text: string, width: number): string[] {
+  return text.split('\n').flatMap((paragraph) => {
+    const lines: string[] = []
+    let rest = paragraph.trim()
+    while (rest.length > width) {
+      const space = rest.lastIndexOf(' ', width)
+      const end = space > 0 ? space : width
+      lines.push(rest.slice(0, end))
+      rest = rest.slice(end).trimStart()
+    }
+    lines.push(rest)
+    return lines
+  })
+}
+
+function wrapRow(left: string, right: string, width: number): string[] {
+  if (left.length + right.length < width) return [rowText(left, right, width)]
+  const available = width - right.length - 1
+  if (available < 1) return [...wrapText(left, width), ...wrapText(right, width)]
+  const lines = wrapText(left, available)
+  return [...lines.slice(0, -1), rowText(lines.at(-1) || '', right, width)]
+}
+
+export function ticketQrSvg(data: string): string {
+  const matrix = QRCode.create(data, { errorCorrectionLevel: 'M' }).modules
+  const side = matrix.size + 8
+  const path: string[] = []
+  for (let row = 0; row < matrix.size; row++) {
+    for (let col = 0; col < matrix.size; col++) {
+      if (matrix.get(row, col)) path.push(`M${col + 4} ${row + 4}h1v1h-1z`)
+    }
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${side} ${side}" width="160" height="160" role="img" aria-label="QR del comprobante" shape-rendering="crispEdges"><rect width="${side}" height="${side}" fill="white"/><path d="${path.join('')}" fill="black"/></svg>`
+}
+
 export function renderEscPos(doc: TicketDoc, config: PrinterConfig): Uint8Array {
   const p = new EscPosBuilder(doc.cols)
   if (doc.beep && config.beepOnPrint) p.beep()
@@ -334,12 +424,15 @@ export function renderEscPos(doc: TicketDoc, config: PrinterConfig): Uint8Array 
       p.separator(l.char ?? '-')
     } else if (l.t === 'feed') {
       p.feed(l.n ?? 1)
+    } else if (l.t === 'qr') {
+      apply({ align: 'center' })
+      p.qr(l.data, doc.cols <= 32 ? 4 : 5)
     } else if (l.t === 'text') {
-      apply(l)
-      p.line(l.text)
+      const size = apply(l)
+      for (const text of wrapText(l.text, widthFor(doc.cols, size))) p.line(text)
     } else {
       const size = apply(l)
-      p.row(l.left, l.right, widthFor(doc.cols, size))
+      for (const text of wrapRow(l.left, l.right, widthFor(doc.cols, size))) p.line(text)
     }
   }
 
@@ -363,10 +456,12 @@ export function renderText(doc: TicketDoc): string {
   for (const l of doc.lines) {
     if (l.t === 'sep') out.push((l.char ?? '-').repeat(doc.cols))
     else if (l.t === 'feed') for (let i = 0; i < (l.n ?? 1); i++) out.push('')
+    else if (l.t === 'qr') out.push('[QR del comprobante]', ...wrapText(l.data, doc.cols))
     else if (l.t === 'text') {
-      out.push(padLine(l.text, l.align ?? 'left', widthFor(doc.cols, l.size ?? 'normal')))
+      const width = widthFor(doc.cols, l.size ?? 'normal')
+      for (const text of wrapText(l.text, width)) out.push(padLine(text, l.align ?? 'left', width))
     } else {
-      out.push(rowText(l.left, l.right, widthFor(doc.cols, l.size ?? 'normal')))
+      out.push(...wrapRow(l.left, l.right, widthFor(doc.cols, l.size ?? 'normal')))
     }
   }
   return out.join('\n')
@@ -393,10 +488,17 @@ export function renderCanvas(doc: TicketDoc): HTMLCanvasElement {
   const sheet = doc.cols * charW
   const width = Math.ceil(sheet) + PADDING * 2
 
-  type Drawn = { text: string; x: number; px: number; bold: boolean; scaleX: number; h: number }
+  type Drawn = { text: string; x: number; px: number; bold: boolean; scaleX: number; h: number; qr?: ReturnType<typeof QRCode.create>['modules'] }
   const drawn: Drawn[] = []
 
   for (const l of doc.lines) {
+    if (l.t === 'qr') {
+      const qr = QRCode.create(l.data, { errorCorrectionLevel: 'M' }).modules
+      const unit = Math.max(1, Math.floor(Math.min(sheet, 320) / (qr.size + 8)))
+      const h = (qr.size + 8) * unit
+      drawn.push({ text: '', x: PADDING + (sheet - h) / 2, px: 0, bold: false, scaleX: 1, h, qr })
+      continue
+    }
     if (l.t === 'feed') {
       for (let i = 0; i < (l.n ?? 1); i++) {
         drawn.push({ text: '', x: 0, px: BASE_FONT, bold: false, scaleX: 1, h: BASE_FONT * LINE_GAP })
@@ -409,21 +511,23 @@ export function renderCanvas(doc: TicketDoc): HTMLCanvasElement {
     const { px, scaleX, cw } = metricsFor(size)
     const usable = widthFor(doc.cols, size)
 
-    let text: string
+    let texts: string[]
     let align: Align = 'left'
     if (l.t === 'sep') {
-      text = (l.char ?? '-').repeat(doc.cols)
+      texts = [(l.char ?? '-').repeat(doc.cols)]
     } else if (l.t === 'text') {
-      text = l.text.length > usable ? l.text.slice(0, usable) : l.text
+      texts = wrapText(l.text, usable)
       align = l.align ?? 'left'
     } else {
-      text = rowText(l.left, l.right, usable)
+      texts = wrapRow(l.left, l.right, usable)
     }
 
-    const w = text.length * cw * charW
-    const x =
-      align === 'center' ? PADDING + (sheet - w) / 2 : align === 'right' ? PADDING + sheet - w : PADDING
-    drawn.push({ text, x, px, bold, scaleX, h: px * LINE_GAP })
+    for (const text of texts) {
+      const w = text.length * cw * charW
+      const x =
+        align === 'center' ? PADDING + (sheet - w) / 2 : align === 'right' ? PADDING + sheet - w : PADDING
+      drawn.push({ text, x, px, bold, scaleX, h: px * LINE_GAP })
+    }
   }
 
   const height = Math.ceil(drawn.reduce((acc, d) => acc + d.h, 0)) + PADDING * 2
@@ -439,7 +543,14 @@ export function renderCanvas(doc: TicketDoc): HTMLCanvasElement {
 
   let y = PADDING
   for (const d of drawn) {
-    if (d.text) {
+    if (d.qr) {
+      const unit = d.h / (d.qr.size + 8)
+      for (let row = 0; row < d.qr.size; row++) {
+        for (let col = 0; col < d.qr.size; col++) {
+          if (d.qr.get(row, col)) ctx.fillRect(d.x + (col + 4) * unit, y + (row + 4) * unit, unit, unit)
+        }
+      }
+    } else if (d.text) {
       ctx.save()
       ctx.translate(d.x, y + (d.h - d.px) / 2)
       ctx.scale(d.scaleX, 1)

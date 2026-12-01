@@ -115,6 +115,16 @@ export class EscPosBuilder {
     return this.push(LF)
   }
 
+  qr(data: string, moduleSize = 5) {
+    const bytes = Array.from(new TextEncoder().encode(data))
+    const length = bytes.length + 3
+    this.push(GS, 0x28, 0x6b, 4, 0, 49, 65, 50, 0) // Modelo 2
+    this.push(GS, 0x28, 0x6b, 3, 0, 49, 67, moduleSize)
+    this.push(GS, 0x28, 0x6b, 3, 0, 49, 69, 49) // Corrección M
+    this.push(GS, 0x28, 0x6b, length & 0xff, length >> 8, 49, 80, 48, ...bytes)
+    return this.push(GS, 0x28, 0x6b, 3, 0, 49, 81, 48, LF)
+  }
+
   columns(cols: { text: string; width: number; align?: 'left' | 'right' | 'center' }[]) {
     let result = ''
     for (const col of cols) {

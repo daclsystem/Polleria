@@ -185,6 +185,24 @@ export type ComprobanteImpresion = {
   rucEmisor?: string
   clienteDoc?: string
   clienteNombre?: string
+  representacion?: {
+    ruc: string
+    razonSocial: string
+    direccionFiscal: string
+    tipo: '01' | '03'
+    serie: string
+    numero: number
+    fecha: string
+    cliente: { tipo: '6' | '1' | '-'; documento: string; nombre: string }
+    clienteDireccion?: string
+    lineas: Array<{ descripcion: string; cantidad: number; precio: number; base: number; igv: number }>
+    tasa: number
+    base: number
+    igv: number
+    total: number
+    totalLetras: string
+    qr: string
+  }
 }
 
 export type PaySplit = {

@@ -1,0 +1,30 @@
+Versión 1.6.72 · 30/11/2026 21:14 (Lima)
+
+SYSTEM
+Compilado y empaquetado para que el propietario lo suba al hosting.
+Archivo: Polleria_1.6.72_System.zip
+Incluye la carpeta system para actualizar /system/.
+Build: 2026.11.30a
+SHA256 ZIP: df614ef657f4d29c8d3c380a6ddf2b89f033c42d134071ad3248d94e60e50d5c
+System no fue publicado por esta intervención.
+
+API
+Publicada en 116.203.70.104, /opt/polleria/api.
+Actualizados fuente y compilado de emision, sunatPdf y comprobanteImpresion.
+Respaldo: /opt/polleria/backups/impresion-fiscal-1.6.72-20261201T021347Z
+Verificados los hashes de los seis archivos publicados.
+API local y pública saludables: ok, db y realtime en true.
+Lectura de tres XML históricos validada sin emitir nuevos comprobantes de prueba.
+
+CAMBIO
+La impresión de boletas y facturas utiliza los datos del comprobante emitido:
+emisor, dirección fiscal, cliente, detalle, IGV, total en letras y QR.
+Las reimpresiones históricas recuperan esa información del XML guardado.
+Formatos de 58 y 80 mm, impresión directa, vista de navegador e imagen.
+
+VALIDACIÓN
+57 pruebas aprobadas en local durante la corrección; API y System compilados.
+Inspección visual de boleta, factura e imágenes compartidas en ambos anchos.
+Lint de los archivos modificados y git diff --check sin observaciones.
+
+No contiene credenciales. Informe interno; no subirlo al directorio público.

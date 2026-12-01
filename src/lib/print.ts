@@ -3,7 +3,7 @@ import { getDeviceOS } from './platform'
 import { printRawbt, sendToPrinter } from './printer-driver'
 import { defaultPrinterSetup, loadPrinterSetup } from './printerStore'
 import { prepareTicketShare, shareTicketPayload } from './share'
-import { buildTicketDoc, comprobanteTicket, renderEscPos, type TicketDoc, type TicketKind } from './ticket-doc'
+import { buildTicketDoc, comprobanteTicket, renderEscPos, ticketQrSvg, type TicketDoc, type TicketKind } from './ticket-doc'
 import type { Order, PrinterConfig, Settings, User } from '../types'
 import { DEFAULT_PRINTER, PAY_LABEL, TYPE_LABEL } from '../types'
 import { publicWebHost, withBase } from './paths'
@@ -33,7 +33,7 @@ function ticketShell(title: string, inner: string, width = '80mm') {
     @page { size: ${width} auto; margin: 4mm; }
     html, body { margin: 0; padding: 0; background: #fff; color: #111; }
     body { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-size: 12px; }
-    .sheet { width: 72mm; margin: 0 auto; padding: 12px 0 24px; }
+    .sheet { width: calc(${width} - 8mm); max-width: 100%; margin: 0 auto; padding: 12px 0 24px; overflow-wrap: anywhere; }
     .center { text-align: center; }
     .brand { font-size: 16px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; }
     .logo { display: block; width: 62mm; max-width: 100%; height: auto; margin: 0 auto 6px; background: #fff; }
@@ -46,6 +46,10 @@ function ticketShell(title: string, inner: string, width = '80mm') {
     .big { font-size: 18px; font-weight: 800; }
     .mesa { font-size: 22px; font-weight: 900; letter-spacing: 0.04em; }
     .cut { text-align: center; font-size: 10px; margin-top: 10px; }
+    .fiscal-line { white-space: pre-wrap; }
+    .fiscal-row > :last-child { white-space: nowrap; }
+    .qr { text-align: center; margin: 8px 0; }
+    .qr svg { width: 33mm; height: 33mm; max-width: 100%; }
     h1, h2, p { margin: 0 0 4px; }
     @media print { .noprint { display: none !important; } }
   </style>
@@ -78,7 +82,23 @@ function headerContactHtml(settings: Settings, ruc = settings.ruc) {
   return bits.join('')
 }
 
-export function ticketHtml(order: Order, settings: Settings, kind: TicketKind) {
+function comprobanteHtml(doc: TicketDoc) {
+  const inner = doc.lines.map((line) => {
+    if (line.t === 'sep') return '<hr class="dash" />'
+    if (line.t === 'feed') return `<div style="height:${(line.n ?? 1) * 12}px"></div>`
+    if (line.t === 'qr') return `<div class="qr">${ticketQrSvg(line.data)}</div>`
+    const style = `text-align:${line.align || 'left'};${line.bold ? 'font-weight:700;' : ''}`
+    const large = line.size === 'double' || line.size === 'wide' ? ' big' : ''
+    if (line.t === 'row') return `<div class="row fiscal-row${large}" style="${style}"><span>${esc(line.left)}</span><span>${esc(line.right)}</span></div>`
+    return `<p class="fiscal-line${large}" style="${style}">${esc(line.text)}</p>`
+  }).join('')
+  return ticketShell(doc.title, inner, doc.cols <= 32 ? '58mm' : '80mm')
+}
+
+export function ticketHtml(order: Order, settings: Settings, kind: TicketKind, cols = 48) {
+  if (kind === 'caja' && comprobanteTicket(order).comprobante) {
+    return comprobanteHtml(buildTicketDoc(order, settings, kind, cols))
+  }
   order = reconcileOrderMoney(order, settings.igvRate)
   const fiscal = kind === 'caja' ? comprobanteTicket(order) : undefined
   const printedAt = fiscal?.comprobante?.fechaEmision || new Date().toISOString()
@@ -392,7 +412,7 @@ export async function printTicket(order: Order, settings: Settings, kind: Ticket
   const config = getPrinterConfig(settings, kind)
   const ticket = buildTicketDoc(labeled, settings, kind, config?.cols ?? 48)
   const preview = (error?: string) =>
-    printHtmlFallback(ticketHtml(labeled, settings, kind), { ticket, config: config ?? undefined, error })
+    printHtmlFallback(ticketHtml(labeled, settings, kind, config?.cols ?? 48), { ticket, config: config ?? undefined, error })
 
   if (config && config.driver !== 'browser') {
     const result = await sendToPrinter(renderEscPos(ticket, config), config)
